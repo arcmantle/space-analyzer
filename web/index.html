@@ -16,6 +16,10 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <span id="snapshot-badge" class="badge snapshot-badge hidden">Static Snapshot</span>
+      <a id="btn-export" class="btn btn-secondary" href="/api/export" download title="Download a self-contained offline HTML snapshot">
+        Export HTML
+      </a>
       <button id="btn-rescan" class="btn btn-secondary" title="Rescan current folder">
         Rescan folder
       </button>
@@ -130,6 +134,37 @@
       </div>
     </div>
   </main>
+
+  <div id="scan-overlay" class="scan-overlay hidden">
+    <div class="scan-card">
+      <div class="scan-header">
+        <div class="spinner" aria-hidden="true"></div>
+        <div>
+          <h2>Scanning disk space...</h2>
+          <div id="scan-root" class="meta-line"></div>
+        </div>
+      </div>
+      <div class="scan-stats-grid">
+        <div class="scan-stat">
+          <span class="scan-stat-label">Space found</span>
+          <strong id="scan-bytes">0 B</strong>
+        </div>
+        <div class="scan-stat">
+          <span class="scan-stat-label">Files</span>
+          <strong id="scan-files">0</strong>
+        </div>
+        <div class="scan-stat">
+          <span class="scan-stat-label">Folders</span>
+          <strong id="scan-dirs">0</strong>
+        </div>
+        <div class="scan-stat">
+          <span class="scan-stat-label">Elapsed</span>
+          <strong id="scan-elapsed">0.0s</strong>
+        </div>
+      </div>
+      <div id="scan-current-path" class="scan-path"></div>
+    </div>
+  </div>
 
   <div id="tooltip" class="tooltip hidden"></div>
 

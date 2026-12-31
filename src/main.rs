@@ -3,7 +3,7 @@ mod scanner;
 mod server;
 
 use clap::Parser;
-use scanner::{ScanOptions, scan_directory};
+use scanner::{ScanOptions, ScanProgress, scan_directory_with_progress};
 use server::{AppState, create_router};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -74,7 +74,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_path = cli.path.unwrap_or_else(default_scan_root);
     let target = safety::canonical_or_raw(&raw_path);
 
+    let progress = Arc::new(ScanProgress::new(target.clone()));
+    let token = safety::generate_session_token();
+    let state = Arc::new(AppState {
+        tree: RwLock::new(None),
+        scan_error: RwLock::new(None),
+        progress: Arc::clone(&progress),
+        token,
+    });
+
+    let app = create_router(Arc::clone(&state));
+    let addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let url = format!("http://127.0.0.1:{}", local_addr.port());
+
+    eprintln!("Server running at {}. Press Ctrl+C to stop.", url);
     eprintln!("Scanning {} ...", target.display());
+
+    if !cli.no_open {
+        let _ = open::that(&url);
+    }
+
     let options = ScanOptions {
         root: target,
         exclude_paths: cli.exclude,
@@ -82,41 +103,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use_apparent_size: cli.apparent_size,
     };
 
-    let tree = tokio::task::spawn_blocking(move || {
-        let progress = |files: u64, bytes: u64| {
+    let scan_state = Arc::clone(&state);
+    let scan_progress = Arc::clone(&progress);
+    tokio::task::spawn_blocking(move || {
+        let cb = |files: u64, bytes: u64| {
             eprint!("\rScanned {} files ({})...   ", files, format_bytes(bytes));
             let _ = std::io::stderr().flush();
         };
-        scan_directory(options, Some(&progress))
-    })
-    .await??;
-
-    eprintln!(
-        "\rDone in {:.2}s: {} across {} files and {} folders ({} skipped).",
-        tree.scan_duration_ms as f64 / 1000.0,
-        format_bytes(tree.nodes[0].size),
-        tree.nodes[0].file_count,
-        tree.nodes[0].dir_count,
-        tree.skipped_total,
-    );
-
-    let token = safety::generate_session_token();
-    let state = Arc::new(AppState {
-        tree: RwLock::new(tree),
-        token,
+        match scan_directory_with_progress(options, Some(scan_progress), Some(&cb)) {
+            Ok(tree) => {
+                eprintln!(
+                    "\rDone in {:.2}s: {} across {} files and {} folders ({} skipped).",
+                    tree.scan_duration_ms as f64 / 1000.0,
+                    format_bytes(tree.nodes[0].size),
+                    tree.nodes[0].file_count,
+                    tree.nodes[0].dir_count,
+                    tree.skipped_total,
+                );
+                if let Ok(mut guard) = scan_state.tree.write() {
+                    *guard = Some(tree);
+                }
+            }
+            Err(err) => {
+                eprintln!("\rScan failed: {err}");
+                if let Ok(mut guard) = scan_state.scan_error.write() {
+                    *guard = Some(err.to_string());
+                }
+            }
+        }
     });
-
-    let app = create_router(state);
-    let addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
-    let listener = TcpListener::bind(addr).await?;
-    let local_addr = listener.local_addr()?;
-    let url = format!("http://127.0.0.1:{}", local_addr.port());
-
-    eprintln!("Open {} in your browser. Press Ctrl+C to stop.", url);
-
-    if !cli.no_open {
-        let _ = open::that(&url);
-    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

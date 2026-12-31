@@ -8,8 +8,38 @@ use std::os::unix::fs::MetadataExt;
 use std::os::windows::fs::MetadataExt as WinMetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[derive(Debug)]
+pub struct ScanProgress {
+    pub root_path: PathBuf,
+    pub started_at: Instant,
+    pub files_scanned: AtomicU64,
+    pub dirs_scanned: AtomicU64,
+    pub bytes_scanned: AtomicU64,
+    pub current_path: Mutex<String>,
+}
+
+impl ScanProgress {
+    pub fn new(root_path: PathBuf) -> Self {
+        let initial = root_path.to_string_lossy().to_string();
+        Self {
+            root_path,
+            started_at: Instant::now(),
+            files_scanned: AtomicU64::new(0),
+            dirs_scanned: AtomicU64::new(0),
+            bytes_scanned: AtomicU64::new(0),
+            current_path: Mutex::new(initial),
+        }
+    }
+
+    pub fn update_path(&self, path: &Path) {
+        if let Ok(mut cur) = self.current_path.try_lock() {
+            *cur = path.to_string_lossy().to_string();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -49,6 +79,21 @@ pub struct ScanTree {
     pub skipped: Vec<SkippedEntry>,
     pub skipped_total: usize,
     pub excluded_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotNode {
+    pub id: Option<usize>,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub apparent_size: u64,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub category: &'static str,
+    pub is_other: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SnapshotNode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -150,6 +195,7 @@ struct ScanContext {
     skipped_total: AtomicU64,
     files_scanned: AtomicU64,
     bytes_scanned: AtomicU64,
+    progress: Option<Arc<ScanProgress>>,
 }
 
 impl ScanContext {
@@ -207,7 +253,7 @@ fn file_allocated_size(meta: &fs::Metadata) -> u64 {
 }
 
 #[cfg(unix)]
-fn file_hardlink_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
+fn file_hardlink_key(meta: &fs::Metadata, _path: &Path) -> Option<(u64, u64)> {
     if meta.nlink() > 1 {
         Some((meta.dev(), meta.ino()))
     } else {
@@ -215,8 +261,63 @@ fn file_hardlink_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
-#[cfg(not(unix))]
-fn file_hardlink_key(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+#[cfg(windows)]
+fn file_hardlink_key(_meta: &fs::Metadata, path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_ALL)
+        .open(path)
+        .ok()?;
+
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    if info.n_number_of_links > 1 {
+        let vol = u64::from(info.dw_volume_serial_number);
+        let idx = (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+        Some((vol, idx))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_hardlink_key(_meta: &fs::Metadata, _path: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -287,8 +388,17 @@ pub fn default_exclusions(root: &Path, include_cloud: bool) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scan_directory(
     options: ScanOptions,
+    progress_callback: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> std::io::Result<ScanTree> {
+    scan_directory_with_progress(options, None, progress_callback)
+}
+
+pub fn scan_directory_with_progress(
+    options: ScanOptions,
+    progress: Option<Arc<ScanProgress>>,
     progress_callback: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> std::io::Result<ScanTree> {
     let start = Instant::now();
@@ -312,6 +422,7 @@ pub fn scan_directory(
         skipped_total: AtomicU64::new(0),
         files_scanned: AtomicU64::new(0),
         bytes_scanned: AtomicU64::new(0),
+        progress,
     };
 
     let root_name = root_display_name(&root_path);
@@ -347,6 +458,13 @@ fn scan_dir_recursive(
     ctx: &ScanContext,
     progress_callback: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> TempNode {
+    if let Some(ref p) = ctx.progress {
+        let dirs = p.dirs_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+        if dirs.is_multiple_of(64) {
+            p.update_path(path);
+        }
+    }
+
     let read_dir = match fs::read_dir(path) {
         Ok(rd) => rd,
         Err(err) => {
@@ -403,7 +521,7 @@ fn scan_dir_recursive(
                     progress_callback,
                 ))
             } else if file_type.is_file() {
-                if let Some((dev, ino)) = file_hardlink_key(&meta)
+                if let Some((dev, ino)) = file_hardlink_key(&meta, &child_path)
                     && !ctx.claim_inode(dev, ino)
                 {
                     return None;
@@ -419,6 +537,10 @@ fn scan_dir_recursive(
 
                 let scanned = ctx.files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
                 let total_bytes = ctx.bytes_scanned.fetch_add(size, Ordering::Relaxed) + size;
+                if let Some(ref p) = ctx.progress {
+                    p.files_scanned.fetch_add(1, Ordering::Relaxed);
+                    p.bytes_scanned.fetch_add(size, Ordering::Relaxed);
+                }
                 if let Some(cb) = progress_callback
                     && scanned.is_multiple_of(10_000)
                 {
@@ -862,6 +984,7 @@ impl ScanTree {
             skipped_total: AtomicU64::new(0),
             files_scanned: AtomicU64::new(0),
             bytes_scanned: AtomicU64::new(0),
+            progress: None,
         };
 
         let name = self.nodes[id].name.clone();
@@ -927,6 +1050,79 @@ impl ScanTree {
         }
 
         Ok(true)
+    }
+
+    pub fn build_snapshot_tree(&self, max_depth: usize, max_children: usize) -> SnapshotNode {
+        self.build_snapshot_node(0, max_depth, max_children)
+    }
+
+    fn build_snapshot_node(&self, id: usize, depth: usize, max_children: usize) -> SnapshotNode {
+        let node = &self.nodes[id];
+        let mut children = Vec::new();
+
+        if depth > 0 && node.is_dir {
+            let active: Vec<usize> = node
+                .children
+                .iter()
+                .copied()
+                .filter(|&cid| !self.nodes[cid].deleted && self.nodes[cid].size > 0)
+                .collect();
+
+            let take_count = active.len().min(max_children);
+            let child_max = (max_children * 3 / 4).max(20);
+            for &cid in &active[..take_count] {
+                children.push(self.build_snapshot_node(cid, depth - 1, child_max));
+            }
+
+            if active.len() > take_count {
+                let rest = &active[take_count..];
+                let mut other_size = 0u64;
+                let mut other_apparent = 0u64;
+                let mut other_files = 0u64;
+                let mut other_dirs = 0u64;
+                for &cid in rest {
+                    let c = &self.nodes[cid];
+                    other_size = other_size.saturating_add(c.size);
+                    other_apparent = other_apparent.saturating_add(c.apparent_size);
+                    other_files = other_files.saturating_add(c.file_count);
+                    other_dirs = other_dirs.saturating_add(c.dir_count);
+                    if c.is_dir {
+                        other_dirs = other_dirs.saturating_add(1);
+                    }
+                }
+                if other_size > 0 {
+                    children.push(SnapshotNode {
+                        id: None,
+                        name: format!("Other ({} items)", rest.len()),
+                        is_dir: false,
+                        size: other_size,
+                        apparent_size: other_apparent,
+                        file_count: other_files,
+                        dir_count: other_dirs,
+                        category: "Other",
+                        is_other: true,
+                        children: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        SnapshotNode {
+            id: Some(node.id),
+            name: node.name.clone(),
+            is_dir: node.is_dir,
+            size: node.size,
+            apparent_size: node.apparent_size,
+            file_count: node.file_count,
+            dir_count: node.dir_count,
+            category: if node.is_dir {
+                "Folder"
+            } else {
+                file_category(node.extension.as_deref())
+            },
+            is_other: false,
+            children,
+        }
     }
 }
 
@@ -998,7 +1194,6 @@ mod tests {
         assert_eq!(tree.nodes[0].file_count, 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn skips_duplicate_hard_links() {
         let dir = TempDir::new().unwrap();

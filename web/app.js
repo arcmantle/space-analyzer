@@ -1,5 +1,7 @@
 (() => {
   const SESSION_TOKEN = document.body.dataset.token || "";
+  const STATIC_SNAPSHOT = window.__STATIC_SNAPSHOT__ || null;
+  const IS_STATIC = Boolean(STATIC_SNAPSHOT);
 
   const CATEGORY_COLORS = {
     Folder: "#4f8cff",
@@ -39,6 +41,8 @@
 
   const el = {
     rootMeta: document.getElementById("root-meta"),
+    snapshotBadge: document.getElementById("snapshot-badge"),
+    btnExport: document.getElementById("btn-export"),
     warningsBadge: document.getElementById("warnings-badge"),
     btnWarnings: document.getElementById("btn-warnings"),
     btnRescan: document.getElementById("btn-rescan"),
@@ -61,6 +65,13 @@
     categoryStacked: document.getElementById("category-stacked"),
     categoryTbody: document.getElementById("category-tbody"),
     largestTbody: document.getElementById("largest-tbody"),
+    scanOverlay: document.getElementById("scan-overlay"),
+    scanRoot: document.getElementById("scan-root"),
+    scanBytes: document.getElementById("scan-bytes"),
+    scanFiles: document.getElementById("scan-files"),
+    scanDirs: document.getElementById("scan-dirs"),
+    scanElapsed: document.getElementById("scan-elapsed"),
+    scanCurrentPath: document.getElementById("scan-current-path"),
     tooltip: document.getElementById("tooltip"),
     trashModal: document.getElementById("trash-modal"),
     trashName: document.getElementById("trash-name"),
@@ -173,11 +184,130 @@
     return body;
   }
 
+  // --- Static snapshot indexing ---
+  const staticIndex = new Map();
+  if (IS_STATIC && STATIC_SNAPSHOT.tree) {
+    const rootPath = STATIC_SNAPSHOT.info.root_path || "/";
+    const sep = rootPath.includes("\\") ? "\\" : "/";
+    function indexNode(node, parent, path, crumbs) {
+      const nextCrumbs = [...crumbs, { id: node.id, name: node.name }];
+      if (node.id != null) {
+        staticIndex.set(node.id, { node, parent, path, breadcrumbs: nextCrumbs });
+      }
+      if (node.children) {
+        for (const child of node.children) {
+          const childPath = path.endsWith(sep) ? `${path}${child.name}` : `${path}${sep}${child.name}`;
+          indexNode(child, node, childPath, nextCrumbs);
+        }
+      }
+    }
+    indexNode(STATIC_SNAPSHOT.tree, null, rootPath, []);
+  }
+
+  function queryStaticNode(id) {
+    const entry = staticIndex.get(id);
+    if (!entry) throw new Error(`Node ${id} not found in snapshot.`);
+    const { node, path, breadcrumbs } = entry;
+    const sep = path.includes("\\") ? "\\" : "/";
+    const parentSize = Math.max(node.size || 0, 1);
+    const children = node.children || [];
+    const rows = children
+      .filter((c) => !c.is_other && c.id != null)
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        path: path.endsWith(sep) ? `${path}${c.name}` : `${path}${sep}${c.name}`,
+        is_dir: c.is_dir,
+        size: c.size,
+        apparent_size: c.apparent_size,
+        percent: node.size > 0 ? (c.size / parentSize) * 100 : 0,
+        file_count: c.file_count,
+        dir_count: c.dir_count || 0,
+        category: c.category,
+        can_delete: false,
+      }));
+
+    return {
+      id: node.id,
+      name: node.name,
+      path,
+      is_dir: node.is_dir,
+      size: node.size,
+      apparent_size: node.apparent_size,
+      file_count: node.file_count,
+      dir_count: node.dir_count || 0,
+      breadcrumbs,
+      chart: node,
+      rows,
+      total_children: rows.length,
+    };
+  }
+
+  function queryStaticSummary(id) {
+    if (id === 0 && STATIC_SNAPSHOT.summary) {
+      return STATIC_SNAPSHOT.summary;
+    }
+    const entry = staticIndex.get(id);
+    if (!entry) return STATIC_SNAPSHOT.summary;
+    const rootNode = entry.node;
+    const catTotals = new Map();
+    const files = [];
+    const sep = entry.path.includes("\\") ? "\\" : "/";
+
+    function walk(n, p) {
+      if (n.is_dir && n.children) {
+        for (const c of n.children) {
+          const cp = p.endsWith(sep) ? `${p}${c.name}` : `${p}${sep}${c.name}`;
+          walk(c, cp);
+        }
+      } else if (!n.is_dir) {
+        const cat = n.category || "Other";
+        const cur = catTotals.get(cat) || { size: 0, file_count: 0 };
+        cur.size += n.size || 0;
+        cur.file_count += n.file_count || 1;
+        catTotals.set(cat, cur);
+        if (!n.is_other && n.id != null) {
+          files.push({
+            id: n.id,
+            name: n.name,
+            path: p,
+            size: n.size,
+            apparent_size: n.apparent_size,
+            category: cat,
+            can_delete: false,
+          });
+        }
+      }
+    }
+    walk(rootNode, entry.path);
+    files.sort((a, b) => b.size - a.size);
+    const total = rootNode.size || 0;
+    const denom = Math.max(total, 1);
+    const categories = [...catTotals.entries()]
+      .map(([category, v]) => ({
+        category,
+        size: v.size,
+        file_count: v.file_count,
+        percent: total > 0 ? (v.size / denom) * 100 : 0,
+      }))
+      .sort((a, b) => b.size - a.size);
+
+    return {
+      node_id: id,
+      total_size: total,
+      largest_files: files.slice(0, 50),
+      categories,
+    };
+  }
+
   async function loadInfo() {
-    state.info = await apiGet("/api/info");
+    state.info = IS_STATIC ? STATIC_SNAPSHOT.info : await apiGet("/api/info");
     const info = state.info;
     const secs = (info.scan_duration_ms / 1000).toFixed(2);
-    el.rootMeta.textContent = `${info.root_path} — ${formatBytes(info.size)} (${formatNumber(info.file_count)} files, ${secs}s, ${info.size_mode} size)`;
+    const exportedSuffix = info.exported_at_unix
+      ? ` • Snapshot ${new Date(info.exported_at_unix * 1000).toLocaleString()}`
+      : "";
+    el.rootMeta.textContent = `${info.root_path} — ${formatBytes(info.size)} (${formatNumber(info.file_count)} files, ${secs}s, ${info.size_mode} size)${exportedSuffix}`;
     el.warningsBadge.textContent = formatNumber(info.skipped_total);
     el.warningsBadge.classList.toggle("has-warnings", info.skipped_total > 0);
   }
@@ -185,10 +315,12 @@
   async function loadNode(id) {
     state.currentId = id;
     clearSelection();
-    const [nodeData, summaryData] = await Promise.all([
-      apiGet(`/api/node/${id}?depth=4&max_children=70&max_rows=500`),
-      apiGet(`/api/summary/${id}?limit=50`),
-    ]);
+    const [nodeData, summaryData] = IS_STATIC
+      ? [queryStaticNode(id), queryStaticSummary(id)]
+      : await Promise.all([
+          apiGet(`/api/node/${id}?depth=4&max_children=70&max_rows=500`),
+          apiGet(`/api/summary/${id}?limit=50`),
+        ]);
     state.currentNode = nodeData;
     state.currentSummary = summaryData;
     renderAll();
@@ -202,7 +334,9 @@
     }
     el.selectionLabel.textContent = `${item.name} (${formatBytes(item.size)})`;
     el.btnSelOpen.classList.toggle("hidden", !item.is_dir);
-    el.btnSelTrash.disabled = item.can_delete === false;
+    el.btnSelFinder.classList.toggle("hidden", IS_STATIC);
+    el.btnSelTrash.classList.toggle("hidden", IS_STATIC);
+    el.btnSelTrash.disabled = IS_STATIC || item.can_delete === false;
     el.selectionBar.classList.remove("hidden");
   }
 
@@ -661,8 +795,12 @@
         <td class="num">${formatBytes(row.size)}</td>
         <td class="num">${formatNumber(row.file_count)}</td>
         <td class="col-actions">
-          <button class="btn btn-xs btn-secondary" data-finder-id="${row.id}">Reveal</button>
-          <button class="btn btn-xs btn-danger" data-trash-id="${row.id}" ${row.can_delete ? "" : "disabled title='Protected path'"}>Trash</button>
+          ${
+            IS_STATIC
+              ? '<span style="color:var(--muted);font-size:12px">Read-only</span>'
+              : `<button class="btn btn-xs btn-secondary" data-finder-id="${row.id}">Reveal</button>
+                 <button class="btn btn-xs btn-danger" data-trash-id="${row.id}" ${row.can_delete ? "" : "disabled title='Protected path'"}>Trash</button>`
+          }
         </td>
       `;
 
@@ -671,10 +809,12 @@
         if (row.is_dir) loadNode(row.id);
       });
 
-      tr.querySelector("[data-finder-id]").addEventListener("click", () => revealItem(row.id));
-      const trashBtn = tr.querySelector("[data-trash-id]");
-      if (row.can_delete) {
-        trashBtn.addEventListener("click", () => promptTrash(row));
+      if (!IS_STATIC) {
+        tr.querySelector("[data-finder-id]").addEventListener("click", () => revealItem(row.id));
+        const trashBtn = tr.querySelector("[data-trash-id]");
+        if (row.can_delete) {
+          trashBtn.addEventListener("click", () => promptTrash(row));
+        }
       }
 
       el.listTbody.appendChild(tr);
@@ -727,15 +867,21 @@
         <td><span class="cat-pill"><span class="swatch" style="background:${color}"></span>${escapeHtml(file.category)}</span></td>
         <td class="num">${formatBytes(file.size)}</td>
         <td class="col-actions">
-          <button class="btn btn-xs btn-secondary" data-finder-id="${file.id}">Reveal</button>
-          <button class="btn btn-xs btn-danger" data-trash-id="${file.id}" ${file.can_delete ? "" : "disabled"}>Trash</button>
+          ${
+            IS_STATIC
+              ? '<span style="color:var(--muted);font-size:12px">Read-only</span>'
+              : `<button class="btn btn-xs btn-secondary" data-finder-id="${file.id}">Reveal</button>
+                 <button class="btn btn-xs btn-danger" data-trash-id="${file.id}" ${file.can_delete ? "" : "disabled"}>Trash</button>`
+          }
         </td>
       `;
 
-      tr.querySelector("[data-finder-id]").addEventListener("click", () => revealItem(file.id));
-      const trashBtn = tr.querySelector("[data-trash-id]");
-      if (file.can_delete) {
-        trashBtn.addEventListener("click", () => promptTrash(file));
+      if (!IS_STATIC) {
+        tr.querySelector("[data-finder-id]").addEventListener("click", () => revealItem(file.id));
+        const trashBtn = tr.querySelector("[data-trash-id]");
+        if (file.can_delete) {
+          trashBtn.addEventListener("click", () => promptTrash(file));
+        }
       }
       el.largestTbody.appendChild(tr);
     }
@@ -865,9 +1011,39 @@
     resizeTimer = setTimeout(renderTreemap, 120);
   });
 
+  async function waitForScan() {
+    while (true) {
+      const prog = await apiGet("/api/progress");
+      if (prog.status === "ready") {
+        el.scanOverlay.classList.add("hidden");
+        return;
+      }
+      if (prog.status === "error") {
+        el.scanOverlay.classList.add("hidden");
+        throw new Error(prog.error || "Scan failed.");
+      }
+      el.scanOverlay.classList.remove("hidden");
+      el.scanRoot.textContent = prog.root_path || "";
+      el.scanBytes.textContent = formatBytes(prog.bytes_scanned);
+      el.scanFiles.textContent = formatNumber(prog.files_scanned);
+      el.scanDirs.textContent = formatNumber(prog.dirs_scanned);
+      el.scanElapsed.textContent = `${((prog.elapsed_ms || 0) / 1000).toFixed(1)}s`;
+      el.scanCurrentPath.textContent = prog.current_path || "";
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+
   // Boot
   (async function init() {
+    if (IS_STATIC) {
+      el.snapshotBadge.classList.remove("hidden");
+      el.btnExport.classList.add("hidden");
+      el.btnRescan.classList.add("hidden");
+    }
     try {
+      if (!IS_STATIC) {
+        await waitForScan();
+      }
       await loadInfo();
       await loadNode(0);
     } catch (err) {
