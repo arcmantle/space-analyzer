@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Space Analyzer</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body data-token="{{SESSION_TOKEN}}">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true"></div>
+      <div>
+        <h1>Space Analyzer</h1>
+        <div id="root-meta" class="meta-line">Loading scan data...</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-rescan" class="btn btn-secondary" title="Rescan current folder">
+        Rescan folder
+      </button>
+      <button id="btn-warnings" class="btn btn-secondary">
+        Warnings <span id="warnings-badge" class="badge">0</span>
+      </button>
+    </div>
+  </header>
+
+  <section class="nav-bar">
+    <div class="nav-left">
+      <button id="btn-up" class="btn btn-ghost" disabled title="Go to parent folder">Up</button>
+      <nav id="breadcrumbs" class="breadcrumbs" aria-label="Folder path"></nav>
+    </div>
+    <div id="current-stats" class="current-stats"></div>
+  </section>
+
+  <section class="tabs-bar">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-view="treemap" role="tab">Treemap</button>
+      <button class="tab" data-view="sunburst" role="tab">Sunburst</button>
+      <button class="tab" data-view="list" role="tab">Folder List</button>
+      <button class="tab" data-view="summary" role="tab">Summary</button>
+    </div>
+    <div id="selection-bar" class="selection-bar hidden">
+      <span id="selection-label" class="selection-label"></span>
+      <button id="btn-sel-open" class="btn btn-xs btn-secondary hidden">Open folder</button>
+      <button id="btn-sel-finder" class="btn btn-xs btn-secondary">Reveal</button>
+      <button id="btn-sel-trash" class="btn btn-xs btn-danger">Move to Trash</button>
+      <button id="btn-sel-clear" class="btn btn-xs btn-ghost">Close</button>
+    </div>
+  </section>
+
+  <main class="main-content">
+    <div id="view-treemap" class="view active">
+      <div id="treemap-container" class="chart-stage"></div>
+    </div>
+
+    <div id="view-sunburst" class="view">
+      <div class="sunburst-layout">
+        <div id="sunburst-container" class="sunburst-stage"></div>
+        <aside id="sunburst-legend" class="sunburst-legend"></aside>
+      </div>
+    </div>
+
+    <div id="view-list" class="view">
+      <div class="list-toolbar">
+        <input id="list-filter" type="search" placeholder="Filter items in this folder..." />
+        <div class="sort-controls">
+          <label for="list-sort">Sort:</label>
+          <select id="list-sort">
+            <option value="size-desc">Size (largest first)</option>
+            <option value="size-asc">Size (smallest first)</option>
+            <option value="name-asc">Name (A-Z)</option>
+            <option value="files-desc">File count</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th class="col-bar">Share</th>
+              <th class="num">Size</th>
+              <th class="num">Files</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="list-tbody"></tbody>
+        </table>
+      </div>
+      <div id="list-footer" class="list-footer"></div>
+    </div>
+
+    <div id="view-summary" class="view">
+      <div class="summary-grid">
+        <section class="card">
+          <h2>Space by file type</h2>
+          <div id="category-stacked" class="stacked-bar"></div>
+          <div class="table-wrap">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th class="num">Files</th>
+                  <th class="num">Size</th>
+                  <th class="num">Share</th>
+                </tr>
+              </thead>
+              <tbody id="category-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Largest files in this folder</h2>
+          <div class="table-wrap">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Type</th>
+                  <th class="num">Size</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="largest-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <div id="tooltip" class="tooltip hidden"></div>
+
+  <div id="trash-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <h3>Move item to Trash?</h3>
+      <p class="modal-desc">
+        This action moves the item to your system Trash or Recycle Bin. You can restore it later.
+      </p>
+      <div class="modal-details">
+        <div><strong>Name:</strong> <span id="trash-name"></span></div>
+        <div><strong>Size:</strong> <span id="trash-size"></span></div>
+        <div class="mono-path"><strong>Path:</strong> <span id="trash-path"></span></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-trash-cancel" class="btn btn-secondary">Cancel</button>
+        <button id="btn-trash-confirm" class="btn btn-danger">Move to Trash</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="warnings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-wide">
+      <h3>Scan exclusions and warnings</h3>
+      <div class="warnings-section">
+        <h4>Excluded paths</h4>
+        <ul id="excluded-list" class="mono-list"></ul>
+      </div>
+      <div class="warnings-section">
+        <h4>Skipped unreadable paths (<span id="skipped-count">0</span>)</h4>
+        <p class="modal-desc">
+          Your operating system can block protected system folders unless you grant disk access or run with elevated permissions.
+        </p>
+        <ul id="skipped-list" class="mono-list scroll-list"></ul>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-warnings-close" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
