@@ -172,7 +172,7 @@ pub fn reveal_in_finder(root: &Path, target: &Path) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             // explorer.exe often returns exit code 1 even when it succeeds
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "windows"))]
         Err(format!("File manager exited with status {status}"))
