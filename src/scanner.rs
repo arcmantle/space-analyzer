@@ -978,19 +978,37 @@ mod tests {
     }
 
     #[test]
-    fn skips_hard_links_and_exclusions() {
+    fn skips_excluded_paths() {
         let dir = TempDir::new().unwrap();
         let skipped_dir = dir.path().join("cloud");
         fs::create_dir_all(&skipped_dir).unwrap();
 
-        let orig = dir.path().join("a.bin");
-        fs::write(&orig, vec![1u8; 2048]).unwrap();
-        fs::hard_link(&orig, dir.path().join("b.bin")).unwrap();
+        fs::write(dir.path().join("a.bin"), vec![1u8; 2048]).unwrap();
         fs::write(skipped_dir.join("ignored.bin"), vec![2u8; 8192]).unwrap();
 
         let opts = ScanOptions {
             root: dir.path().to_path_buf(),
             exclude_paths: vec![skipped_dir],
+            include_cloud: true,
+            use_apparent_size: true,
+        };
+
+        let tree = scan_directory(opts, None).unwrap();
+        assert_eq!(tree.nodes[0].size, 2048);
+        assert_eq!(tree.nodes[0].file_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_duplicate_hard_links() {
+        let dir = TempDir::new().unwrap();
+        let orig = dir.path().join("a.bin");
+        fs::write(&orig, vec![1u8; 2048]).unwrap();
+        fs::hard_link(&orig, dir.path().join("b.bin")).unwrap();
+
+        let opts = ScanOptions {
+            root: dir.path().to_path_buf(),
+            exclude_paths: vec![],
             include_cloud: true,
             use_apparent_size: true,
         };
